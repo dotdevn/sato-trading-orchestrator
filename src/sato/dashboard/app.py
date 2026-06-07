@@ -114,6 +114,26 @@ def main() -> None:
     if latest:
         st.dataframe(latest.get("order_results") or [], use_container_width=True)
 
+    st.subheader("Offline backtest (last run)")
+    bt_path = Path("./data/backtest_last.json")
+    if bt_path.exists():
+        try:
+            bt = json.loads(bt_path.read_text(encoding="utf-8"))
+            metrics = bt.get("metrics") or {}
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Sharpe", f"{metrics.get('sharpe', 0):.2f}")
+            c2.metric("Max DD", f"{metrics.get('max_drawdown', 0):.2%}")
+            c3.metric("Hit rate", f"{metrics.get('hit_rate', 0):.2f}")
+            c4.metric("Trades", metrics.get("n_trades", 0))
+            curve = bt.get("equity_curve") or []
+            if curve:
+                st.line_chart({"equity": curve})
+            st.caption("Hygiene metrics from `sato backtest` — not marketed alpha.")
+        except json.JSONDecodeError:
+            st.write("Could not parse backtest artifact.")
+    else:
+        st.caption("No backtest artifact yet. Run `sato backtest`.")
+
     st.subheader("Run history")
     if decisions:
         summary = [
