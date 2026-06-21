@@ -9,6 +9,21 @@ from sato.models.signals import MarketSignal, SignalSide
 from sato.risk import circuit_breakers, limits, sizing
 
 
+def _atr_from_signal(signal: MarketSignal) -> tuple[float | None, float | None]:
+    feats = signal.features or {}
+    atr = feats.get("atr")
+    atr_pct = feats.get("atr_pct")
+    try:
+        atr_f = float(atr) if atr is not None else None
+    except (TypeError, ValueError):
+        atr_f = None
+    try:
+        atr_pct_f = float(atr_pct) if atr_pct is not None else None
+    except (TypeError, ValueError):
+        atr_pct_f = None
+    return atr_f, atr_pct_f
+
+
 def evaluate_signal(
     signal: MarketSignal,
     portfolio: PortfolioSnapshot,
@@ -16,6 +31,8 @@ def evaluate_signal(
     *,
     circuit_open: bool = False,
     min_confidence: float = 0.0,
+    would_be_day_trade: bool | None = None,
+    returns_by_symbol: dict[str, list[float]] | None = None,
 ) -> RiskDecision:
     """Evaluate a single signal. Pure function — no I/O, no LLM."""
     side = signal.side.value
@@ -82,9 +99,24 @@ def evaluate_signal(
             reason_codes=[open_pos],
         )
 
+    corr = limits.check_correlation(signal, portfolio, config, returns_by_symbol)
+    if corr:
+        return RiskDecision(
+            signal_id=signal.signal_id,
+            symbol=signal.symbol,
+            side=side,
+            approved=False,
+            reason_codes=[corr],
+        )
+
     if signal.side == SignalSide.BUY:
+        atr, atr_pct = _atr_from_signal(signal)
         qty, notional, size_notes = sizing.size_shares(
-            equity=portfolio.equity, price=price, config=config
+            equity=portfolio.equity,
+            price=price,
+            config=config,
+            atr=atr,
+            atr_pct=atr_pct,
         )
         if qty <= 0:
             return RiskDecision(
@@ -94,6 +126,18 @@ def evaluate_signal(
                 approved=False,
                 reason_codes=[RiskReasonCode.ZERO_QTY],
                 notes=",".join(size_notes),
+            )
+
+        name_cap = limits.check_max_name_pct(portfolio, signal, notional, config)
+        if name_cap:
+            return RiskDecision(
+                signal_id=signal.signal_id,
+                symbol=signal.symbol,
+                side=side,
+                approved=False,
+                reason_codes=[name_cap],
+                sized_qty=qty,
+                max_notional=notional,
             )
 
         exposure = limits.check_gross_exposure(portfolio, notional, config)
@@ -171,9 +215,10 @@ def evaluate_signal(
             reason_codes=[sell_check],
         )
 
-    would_day_trade = True  # conservative: treat same-day sells as potential DT
+    # Intent-aware: only count as day trade when caller says so (same-day round trip)
+    dt_flag = True if would_be_day_trade is None else would_be_day_trade
     dt = circuit_breakers.check_day_trade_limit(
-        portfolio, config, would_be_day_trade=would_day_trade
+        portfolio, config, would_be_day_trade=dt_flag
     )
     if dt:
         return RiskDecision(
@@ -198,6 +243,63 @@ def evaluate_signal(
     )
 
 
+def _signal_priority(signal: MarketSignal) -> float:
+    feats = signal.features or {}
+    score = feats.get("score")
+    try:
+        score_f = float(score) if score is not None else 0.0
+    except (TypeError, ValueError):
+        score_f = 0.0
+    return signal.confidence * (1.0 + abs(score_f))
+
+
+def _apply_fill(
+    working: PortfolioSnapshot,
+    signal: MarketSignal,
+    decision: RiskDecision,
+    *,
+    count_day_trade: bool,
+) -> None:
+    if decision.approved and signal.side == SignalSide.BUY:
+        notional = decision.max_notional
+        working.cash -= notional
+        working.buying_power = working.cash
+        existing = working.position_for(signal.symbol)
+        px = decision.limit_price or signal.price_hint or 0.0
+        if existing:
+            existing.quantity += decision.sized_qty
+            existing.market_value = existing.quantity * px
+            existing.shares_available_for_sells = existing.quantity
+        else:
+            from sato.models.account import Position
+
+            working.positions.append(
+                Position(
+                    symbol=signal.symbol.upper(),
+                    quantity=decision.sized_qty,
+                    average_cost=px,
+                    market_value=notional,
+                    shares_available_for_sells=decision.sized_qty,
+                )
+            )
+        working.equity = working.cash + sum(p.market_value for p in working.positions)
+    elif decision.approved and signal.side == SignalSide.SELL:
+        pos = working.position_for(signal.symbol)
+        if pos:
+            px = decision.limit_price or signal.price_hint or 0.0
+            working.cash += decision.sized_qty * px
+            working.buying_power = working.cash
+            pos.quantity -= decision.sized_qty
+            pos.shares_available_for_sells = pos.quantity
+            if pos.quantity <= 1e-9:
+                working.positions = [
+                    p for p in working.positions if p.symbol.upper() != signal.symbol.upper()
+                ]
+            working.equity = working.cash + sum(p.market_value for p in working.positions)
+            if count_day_trade:
+                working.day_trades_used += 1
+
+
 def evaluate_signals(
     signals: list[MarketSignal],
     portfolio: PortfolioSnapshot,
@@ -205,64 +307,68 @@ def evaluate_signals(
     *,
     circuit_open: bool = False,
     min_confidence: float = 0.0,
+    day_trade_symbols: set[str] | None = None,
+    returns_by_symbol: dict[str, list[float]] | None = None,
+    budgeted: bool = True,
 ) -> list[RiskDecision]:
     """
-    Evaluate all signals sequentially, simulating portfolio updates for approved buys
-    so max-open-positions / exposure compound correctly within a run.
-    """
-    # Working copy of portfolio for intra-run accounting
-    working = portfolio.model_copy(deep=True)
-    decisions: list[RiskDecision] = []
-    open_circuit = circuit_open or circuit_breakers.is_circuit_open(working, config)
+    Evaluate signals with intra-run portfolio simulation.
 
-    for signal in signals:
+    When `budgeted` is True, buy candidates are ordered by confidence×score and
+    lower-priority buys that fail remaining budget are marked BUDGET_SKIPPED.
+    """
+    working = portfolio.model_copy(deep=True)
+    open_circuit = circuit_open or circuit_breakers.is_circuit_open(working, config)
+    dt_syms = {s.upper() for s in (day_trade_symbols or set())}
+
+    # Preserve original order for output; process sells first, then ranked buys
+    indexed = list(enumerate(signals))
+    sells = [(i, s) for i, s in indexed if s.side == SignalSide.SELL]
+    buys = [(i, s) for i, s in indexed if s.side == SignalSide.BUY]
+    if budgeted:
+        buys.sort(key=lambda pair: _signal_priority(pair[1]), reverse=True)
+
+    decisions_by_idx: dict[int, RiskDecision] = {}
+
+    for i, signal in sells:
+        would_dt = signal.symbol.upper() in dt_syms if day_trade_symbols is not None else True
         decision = evaluate_signal(
             signal,
             working,
             config,
             circuit_open=open_circuit,
             min_confidence=min_confidence,
+            would_be_day_trade=would_dt,
+            returns_by_symbol=returns_by_symbol,
         )
-        decisions.append(decision)
-        if decision.approved and signal.side == SignalSide.BUY:
-            # Simulate fill for subsequent checks in this batch
-            notional = decision.max_notional
-            working.cash -= notional
-            working.buying_power = working.cash
-            existing = working.position_for(signal.symbol)
-            px = decision.limit_price or signal.price_hint or 0.0
-            if existing:
-                existing.quantity += decision.sized_qty
-                existing.market_value = existing.quantity * px
-                existing.shares_available_for_sells = existing.quantity
-            else:
-                from sato.models.account import Position
+        decisions_by_idx[i] = decision
+        _apply_fill(working, signal, decision, count_day_trade=would_dt)
 
-                working.positions.append(
-                    Position(
-                        symbol=signal.symbol.upper(),
-                        quantity=decision.sized_qty,
-                        average_cost=px,
-                        market_value=notional,
-                        shares_available_for_sells=decision.sized_qty,
-                    )
-                )
-            working.equity = working.cash + sum(p.market_value for p in working.positions)
-        elif decision.approved and signal.side == SignalSide.SELL:
-            pos = working.position_for(signal.symbol)
-            if pos:
-                px = decision.limit_price or signal.price_hint or 0.0
-                working.cash += decision.sized_qty * px
-                working.buying_power = working.cash
-                pos.quantity -= decision.sized_qty
-                pos.shares_available_for_sells = pos.quantity
-                if pos.quantity <= 1e-9:
-                    working.positions = [
-                        p for p in working.positions if p.symbol.upper() != signal.symbol.upper()
-                    ]
-                working.equity = working.cash + sum(
-                    p.market_value for p in working.positions
-                )
-                working.day_trades_used += 1
+    for i, signal in buys:
+        decision = evaluate_signal(
+            signal,
+            working,
+            config,
+            circuit_open=open_circuit,
+            min_confidence=min_confidence,
+            returns_by_symbol=returns_by_symbol,
+        )
+        decisions_by_idx[i] = decision
+        if decision.approved:
+            _apply_fill(working, signal, decision, count_day_trade=False)
+        elif budgeted and RiskReasonCode.MAX_OPEN_POSITIONS in decision.reason_codes:
+            decisions_by_idx[i] = decision.model_copy(
+                update={
+                    "reason_codes": [RiskReasonCode.BUDGET_SKIPPED],
+                    "notes": "Skipped after higher-priority buys filled the book",
+                }
+            )
+        elif budgeted and RiskReasonCode.GROSS_EXPOSURE in decision.reason_codes:
+            decisions_by_idx[i] = decision.model_copy(
+                update={
+                    "reason_codes": [RiskReasonCode.BUDGET_SKIPPED],
+                    "notes": "Skipped: remaining gross budget exhausted",
+                }
+            )
 
-    return decisions
+    return [decisions_by_idx[i] for i in range(len(signals))]

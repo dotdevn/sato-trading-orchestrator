@@ -40,6 +40,15 @@ class Settings(BaseSettings):
     # Extra live guardrail (recommended); applied as min() with max_notional in live mode
     max_live_position_size: float = 50.0
 
+    # Portfolio construction / vol targeting
+    risk_per_trade_pct: float = 0.005
+    atr_lookback: int = 14
+    max_name_pct: float = 0.10
+    max_pairwise_corr: float = 0.75
+    min_confidence: float = 0.55
+    circuit_persist_path: str = "./data/risk_state.json"
+    research_top_k: int = 3
+
     # Paper broker
     paper_starting_cash: float = 10_000.0
     paper_persist_path: str = "./data/paper_broker.db"
@@ -143,6 +152,10 @@ class RiskConfig(BaseSettings):
     max_gross_exposure_pct: float = 0.30
     pdt_equity_threshold_usd: float = 25_000.0
     max_day_trades: int = 3
+    risk_per_trade_pct: float = 0.005
+    atr_lookback: int = 14
+    max_name_pct: float = 0.10
+    max_pairwise_corr: float = 0.75
     allowed_sides: tuple[str, ...] = ("buy", "sell")
 
     @classmethod
@@ -156,6 +169,10 @@ class RiskConfig(BaseSettings):
             max_gross_exposure_pct=settings.max_gross_exposure_pct,
             pdt_equity_threshold_usd=settings.pdt_equity_threshold_usd,
             max_day_trades=settings.max_day_trades,
+            risk_per_trade_pct=settings.risk_per_trade_pct,
+            atr_lookback=settings.atr_lookback,
+            max_name_pct=settings.max_name_pct,
+            max_pairwise_corr=settings.max_pairwise_corr,
         )
 
 

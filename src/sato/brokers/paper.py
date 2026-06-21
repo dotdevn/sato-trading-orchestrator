@@ -47,6 +47,9 @@ class PaperBrokerAdapter:
         self.account_id = "paper-account"
         self._persist_path = Path(persist_path) if persist_path else None
         self._round_trips_today: dict[str, int] = {}
+        # symbol -> ISO date of most recent buy (for same-day round-trip detection)
+        self._buy_dates: dict[str, str] = {}
+        self._today = datetime.now(timezone.utc).date().isoformat()
         if self._persist_path:
             self._load()
 
@@ -131,23 +134,35 @@ class PaperBrokerAdapter:
         *,
         indicators: list[str] | None = None,
     ) -> dict[str, Any]:
+        from sato.research.features import compute_features
+
         hist = await self.get_historicals(symbol)
-        closes = [b["close"] for b in hist]
-        sma = sum(closes[-10:]) / min(10, len(closes))
-        ret_1d = (closes[-1] - closes[-2]) / closes[-2] if len(closes) >= 2 else 0.0
-        # Simple RSI approximation from last 14 returns
-        rsi = self._approx_rsi(closes)
-        wanted = set(indicators or ["rsi", "sma_10", "return_1d", "above_sma"])
+        feat = compute_features(symbol, hist)
+        if feat is None:
+            return {"symbol": symbol.upper()}
+        wanted = set(
+            indicators
+            or [
+                "rsi",
+                "sma_10",
+                "return_1d",
+                "return_5d",
+                "above_sma",
+                "atr",
+                "atr_pct",
+                "realized_vol",
+            ]
+        )
+        full = feat.as_dict()
         out: dict[str, Any] = {"symbol": symbol.upper()}
-        if "rsi" in wanted:
-            out["rsi"] = rsi
-        if "sma_10" in wanted:
-            out["sma_10"] = sma
-        if "return_1d" in wanted:
-            out["return_1d"] = ret_1d
-        if "above_sma" in wanted:
-            out["above_sma"] = closes[-1] > sma
+        for key in wanted:
+            if key in full:
+                out[key] = full[key]
         return out
+
+    def same_day_round_trip_symbols(self) -> set[str]:
+        """Symbols whose most recent buy was today (selling would be a day trade)."""
+        return {sym for sym, d in self._buy_dates.items() if d == self._today}
 
     async def get_tradability(self, symbols: list[str]) -> dict[str, bool]:
         return {s.upper(): s.upper() in self.quotes for s in symbols}
@@ -235,6 +250,7 @@ class PaperBrokerAdapter:
                     market_value=notional,
                     shares_available_for_sells=intent.quantity,
                 )
+            self._buy_dates[sym] = self._today
         else:
             pos = self.positions.get(sym)
             sellable = pos.sellable_qty if pos else 0.0
@@ -249,8 +265,8 @@ class PaperBrokerAdapter:
                 )
                 self._store_result(result)
                 return result
-            # Day-trade approximation: buy then sell same day
-            if pos.quantity > 0:
+            # Day-trade: sell after a same-calendar-day buy
+            if self._buy_dates.get(sym) == self._today:
                 self._round_trips_today[sym] = self._round_trips_today.get(sym, 0) + 1
                 self.day_trades_used = sum(self._round_trips_today.values())
             pnl = (price - pos.average_cost) * intent.quantity
@@ -260,6 +276,7 @@ class PaperBrokerAdapter:
             pos.shares_available_for_sells = pos.quantity
             if pos.quantity <= 1e-9:
                 del self.positions[sym]
+                self._buy_dates.pop(sym, None)
 
         self._mark_to_market()
         result = OrderResult(
@@ -316,22 +333,9 @@ class PaperBrokerAdapter:
 
     @staticmethod
     def _approx_rsi(closes: list[float], period: int = 14) -> float:
-        if len(closes) < 2:
-            return 50.0
-        gains: list[float] = []
-        losses: list[float] = []
-        for i in range(1, len(closes)):
-            delta = closes[i] - closes[i - 1]
-            gains.append(max(delta, 0.0))
-            losses.append(max(-delta, 0.0))
-        window_g = gains[-period:]
-        window_l = losses[-period:]
-        avg_gain = sum(window_g) / len(window_g)
-        avg_loss = sum(window_l) / len(window_l)
-        if avg_loss < 1e-12:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return 100.0 - (100.0 / (1.0 + rs))
+        from sato.research.features import wilder_rsi
+
+        return wilder_rsi(closes, period=period)
 
     def _load(self) -> None:
         if not self._persist_path or not self._persist_path.exists():
@@ -356,6 +360,13 @@ class PaperBrokerAdapter:
             }
             self.orders = [OrderResult.model_validate(o) for o in data.get("orders", [])]
             self._idempotency = {o.client_order_id: o for o in self.orders}
+            self._buy_dates = {
+                str(k).upper(): str(v) for k, v in (data.get("buy_dates") or {}).items()
+            }
+            self._round_trips_today = {
+                str(k).upper(): int(v)
+                for k, v in (data.get("round_trips_today") or {}).items()
+            }
         finally:
             conn.close()
 
@@ -370,6 +381,8 @@ class PaperBrokerAdapter:
             "quotes": self.quotes,
             "positions": {k: v.model_dump(mode="json") for k, v in self.positions.items()},
             "orders": [o.model_dump(mode="json") for o in self.orders],
+            "buy_dates": self._buy_dates,
+            "round_trips_today": self._round_trips_today,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
         conn = sqlite3.connect(self._persist_path)

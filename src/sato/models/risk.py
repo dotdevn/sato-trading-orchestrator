@@ -24,6 +24,9 @@ class RiskReasonCode(str, Enum):
     INSUFFICIENT_BUYING_POWER = "insufficient_buying_power"
     UNKNOWN_PRICE = "unknown_price"
     BELOW_MIN_CONFIDENCE = "below_min_confidence"
+    NAME_CONCENTRATION = "name_concentration"
+    CORRELATION_HAIRCUT = "correlation_haircut"
+    BUDGET_SKIPPED = "budget_skipped"
 
 
 class RiskDecision(BaseModel):
