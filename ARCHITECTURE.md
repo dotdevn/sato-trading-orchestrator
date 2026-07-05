@@ -78,6 +78,18 @@ Routing after risk: if any decision is approved → execute; else → finalize.
 
 **Why:** Enough to explain a run (“here’s the signal, reject reason, fill”) without operating a full observability stack.
 
+### 9. Research is measurable, not marketed alpha
+
+**Decision:** Feature matrix (Wilder RSI, SMA, multi-horizon returns, ATR, vol) + cross-sectional ranking; optional LLM over the same matrix; `sato backtest` for offline hygiene metrics.
+
+**Why:** Candidates should be inspectable and replayable. Claiming edge from a one-shot LLM call is dishonest.
+
+### 10. Risk budgets over flat micro caps alone
+
+**Decision:** Vol-targeted sizing (ATR) under a hard notional ceiling; per-name and pairwise-corr caps; budgeted picks by confidence×score; circuit halt persisted across runs.
+
+**Why:** Flat `$50` caps are necessary blast-radius controls but are not portfolio construction.
+
 ## Threat model (condensed)
 
 | Threat | Mitigation |
@@ -87,7 +99,8 @@ Routing after risk: if any decision is approved → execute; else → finalize.
 | Accidental live in CI | Double flag + `assert_safe_for_ci` + GHA paper env |
 | Wrong Robinhood account | Explicit `account_number` on scoped tools; Agentic account only |
 | Duplicate submits | Client idempotency keys |
-| Unbounded loss | Daily loss / exposure / open-position / notional caps |
+| Unbounded loss | Daily loss / exposure / open-position / notional / name / corr caps |
+| Halt forgotten next run | Persisted circuit state + `sato risk-reset` |
 
 ## What we deliberately do not do (v1)
 
@@ -96,3 +109,4 @@ Routing after risk: if any decision is approved → execute; else → finalize.
 - Multi-broker beyond the adapter interface  
 - LLM-generated sizing  
 - Claiming alpha  
+- Full FINRA PDT engine / mean-variance optimization  

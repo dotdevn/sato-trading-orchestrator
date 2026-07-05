@@ -37,6 +37,8 @@ Supervisor (LangGraph)
 
 - Paper end-to-end path with no API keys
 - Live read + optional micro order behind double flags
+- Feature-based research + offline `sato backtest` hygiene metrics
+- Vol-aware risk gate with name/corr caps and persistent halt
 - Decision JSONL + dashboard
 - Unit + integration tests and paper-only GitHub Actions CI
 

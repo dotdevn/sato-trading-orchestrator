@@ -37,3 +37,6 @@ jobs:
 
       - name: Run unit + integration tests
         run: uv run pytest tests/unit tests/integration -q
+
+      - name: Offline backtest smoke
+        run: uv run sato backtest --days 80 --out ./data/backtest_ci.json
