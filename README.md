@@ -50,7 +50,7 @@ flowchart TD
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+.
 
 ```bash
-git clone https://github.com/nikhildd32/sato-trading-orchestrator.git
+git clone https://github.com/dotdevn/sato-trading-orchestrator.git
 cd sato-trading-orchestrator
 uv sync --all-extras
 cp .env.example .env

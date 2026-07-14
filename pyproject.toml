@@ -51,9 +51,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/nikhildd32/sato-trading-orchestrator"
-Repository = "https://github.com/nikhildd32/sato-trading-orchestrator"
-Issues = "https://github.com/nikhildd32/sato-trading-orchestrator/issues"
+Homepage = "https://github.com/dotdevn/sato-trading-orchestrator"
+Repository = "https://github.com/dotdevn/sato-trading-orchestrator"
+Issues = "https://github.com/dotdevn/sato-trading-orchestrator/issues"
 
 [project.scripts]
 sato = "sato.cli:app"
